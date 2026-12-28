@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Runs SourceKit-LSP behind a proxy that maps nested source files to their compiled symlinks.
 
+The source of truth for the shared proxy logic is
+https://github.com/alexeichhorn/swift-nested-sources/blob/main/Tools/sourcekit-nested-sources.py
+Make shared fixes upstream and port them to local copies. SwiftPM doesn't update these copies.
+
 The `NestedSources` plugin compiles `Jobs/Service.swift` as a symlink such as `Jobs%2FService.swift`, and SourceKit-LSP
 only knows that path. The editor opens the original, so this proxy rewrites document URIs to the symlink on the way in
 and back to the original on the way out. Message text and source contents pass through unchanged.
@@ -14,7 +18,9 @@ build system writes the compiler outputs of plugin-generated files into the proj
 
 from __future__ import annotations
 
+import glob
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -41,10 +47,11 @@ class OpenFiles:
         # Original URI -> the `didOpen` document of a file SourceKit-LSP has under that URI, or `None` once the editor
         # edited it, as its text is then unknown here.
         self.under_original: dict[str, dict[str, Any] | None] = {}
+        self.symlinks = SymlinkMap()
 
     def uris(self, send: Callable[[Any], None]) -> dict[str, str]:
         """Maps original URIs to the URIs SourceKit-LSP knows, first reopening files whose symlink appeared."""
-        uris = symlink_uris()
+        uris = dict(self.symlinks.current())
         for original, document in list(self.under_original.items()):
             if (symlink := uris.get(original)) is None:
                 continue
@@ -71,14 +78,33 @@ class OpenFiles:
             self.under_original[uri] = None
 
 
-def symlink_uris() -> dict[str, str]:
-    """Maps each original file URI to the symlink SourceKit-LSP compiles."""
-    outputs = scratch / "plugins/outputs"
-    return {
-        path.resolve().as_uri(): path.as_uri()
-        for path in outputs.glob("*/*/destination/NestedSources/*.swift")
-        if path.is_symlink()
-    }
+class SymlinkMap:
+    """Maps each original file URI to the symlink SourceKit-LSP compiles.
+
+    SourceKit-LSP sends thousands of messages while it starts, so the links are only read again after a plugin run
+    changed one of their folders.
+    """
+
+    def __init__(self):
+        self.folders: dict[str, int] = {}
+        self.uris: dict[str, str] = {}
+
+    def current(self) -> dict[str, str]:
+        folders = {}
+        for folder in glob.glob(f"{glob.escape(str(scratch))}/plugins/outputs/*/*/destination/NestedSources"):
+            try:
+                folders[folder] = os.stat(folder).st_mtime_ns
+            except FileNotFoundError:  # A plugin run is replacing it.
+                continue
+        if folders != self.folders:
+            self.uris = {
+                path.resolve().as_uri(): path.as_uri()
+                for folder in folders
+                for path in Path(folder).glob("*.swift")
+                if path.is_symlink()
+            }
+            self.folders = folders
+        return self.uris
 
 
 def remap(value: Any, uris: dict[str, str]) -> Any:
@@ -148,9 +174,10 @@ def main():
             to_server.close()
 
     threading.Thread(target=forward_editor_messages, daemon=True).start()
+    symlinks = SymlinkMap()
     try:
         while (message := read_message(from_server)) is not None:
-            originals = {symlink: original for original, symlink in symlink_uris().items()}
+            originals = {symlink: original for original, symlink in symlinks.current().items()}
             write_message(sys.stdout.buffer, remap(message, originals))
     finally:
         if server.poll() is None:
